@@ -3,7 +3,9 @@ nextflow.enable.dsl     = 2
 /*
 * Pipeline parameters
 */
-
+params.input            = null    // CSV: name,unfiltered_rna_bam,rna_fastq[,hla_alleles]
+params.consensus_input  = null    // CSV: name,jaffal_consensus,longgf_consensus,hla_alleles
+params.include_pvacfuse = false   // run AGFusion + pVACfuse (needs hla_alleles)
 
 include { Jaffal } from './modules/jaffal.nf'
 include { LonggfPrep } from './modules/longgf.nf'
@@ -18,65 +20,106 @@ include { FilterAgfusion_LongGF } from './modules/filter_agfusion_jaffal_protein
 
 workflow {
     main:
-    // Parse input CSV and create two separate channels   
-    input_data = Channel
-        .fromPath(params.input)
-        .splitCsv(header: ['name', 'unfiltered_rna_bam', 'rna_fastq', 'hla_alleles'], sep: ",")
-        .map{ row -> tuple(
-            row.name, 
-            file(row.unfiltered_rna_bam, checkIfExists: true),      // Convert to Path object
-            file(row.rna_fastq, checkIfExists: true),      // Convert to Path object
-            file(row.hla_alleles, checkIfExists: true)      // Convert to Path object
-        ) }
-        //.map{ row -> tuple(row.name, row.normal_vcf, row.tumour_vcf, row.hg_bam, row.hla_alleles) }
+    // ---- Mode and input checks -------------------------------------------
+    // Supplying consensus files means "start at pVACfuse", so it switches pVACfuse on.
+    def from_consensus = params.consensus_input ? true : false
+    def run_pvac       = from_consensus || params.include_pvacfuse.toString() == 'true'
 
-    // Channel 1: name, RNA-seq BAM 
-    bam_channel = input_data
-        .map{ name, unfiltered_rna_bam, rna_fastq, hla_alleles -> tuple(name, unfiltered_rna_bam) }
+    if (params.input && from_consensus)
+        error "Give either --input (run fusion calling) or --consensus_input (start from consensus files), not both."
+    if (!params.input && !from_consensus)
+        error "Missing input: give --input or --consensus_input."
 
-    // Channel 2: name, RNA-seq FASTQ 
-    fastq_channel = input_data
-        .map{ name, unfiltered_rna_bam, rna_fastq, hla_alleles -> tuple(name, rna_fastq) }
+    // Optional path: empty or missing CSV field -> null; otherwise a checked Path
+    def opt_file = { p -> p?.toString()?.trim() ? file(p.toString().trim(), checkIfExists: true) : null }
+    def need_hla = { name, hla ->
+        if (!hla) error "Sample '${name}': hla_alleles is required with --include_pvacfuse / --consensus_input, but none was given."
+        hla
+    }
 
-    // Channel 2a: name, RNA-seq FASTQ - needed for CTAT_LR
-    fastq_channel2 = input_data
-        .map{ name, unfiltered_rna_bam, rna_fastq, hla_alleles -> tuple(name, rna_fastq) }
+    // Channels that are published; they stay empty for steps that don't run
+    def jaffal_out             = channel.empty()
+    def longgf_out             = channel.empty()
+    def ctat_out               = channel.empty()
+    def consensus_out          = channel.empty()
+    def jaffal_agfusion_out    = channel.empty()
+    def longgf_agfusion_out    = channel.empty()
+    def filtered_longgf_out    = channel.empty()
+    def jaffal_pvacfuse_out    = channel.empty()
+    def longgf_pvacfuse_out    = channel.empty()
 
-    //Channel 3: name, hla_alleles
-    alleles_channel = input_data
-        .map{ name, unfiltered_rna_bam, rna_fastq, hla_alleles -> tuple(name, hla_alleles)}
+    def pvac_jaffal_ch  = channel.empty()
+    def pvac_longgf_ch  = channel.empty()
+    def alleles_channel = channel.empty()
 
+    if (!from_consensus) {
+        // ---- Full run: fusion calling + consensus ------------------------
+        // hla_alleles column is optional (may be left empty or omitted)
+        // Parse input CSV and create two separate channels 
+        input_data = channel
+            .fromPath(params.input)
+            .splitCsv(header: ['name', 'unfiltered_rna_bam', 'rna_fastq', 'hla_alleles'], sep: ",")
+            .filter { row -> row.name != 'name' }      // tolerate a header line
+            .map{ row -> tuple(
+                row.name,
+                file(row.unfiltered_rna_bam, checkIfExists: true),
+                file(row.rna_fastq, checkIfExists: true),
+                opt_file(row.hla_alleles)
+            ) }
+        
+        // Channel 1: name, RNA-seq BAM
+        bam_channel   = input_data.map{ name, unfiltered_rna_bam, rna_fastq, hla_alleles -> tuple(name, unfiltered_rna_bam) }
 
-    //Workflow logic
-    //Start by calling with multiple fusion gene calles 
-    Jaffal(fastq_channel)
+        // Channel 2: name, RNA-seq FASTQ
+        fastq_channel = input_data.map{ name, unfiltered_rna_bam, rna_fastq, hla_alleles -> tuple(name, rna_fastq) }
 
-    LonggfPrep(bam_channel)
+        //Workflow logic
+        //Start by calling with multiple fusion gene calles 
+        Jaffal(fastq_channel)
+        LonggfPrep(bam_channel)
+        Longgf(LonggfPrep.out)
+        CTAT_LR(fastq_channel)
 
-    Longgf(LonggfPrep.out)
+        //find consensus between outputs, and filter out only consensus call from within Longgf or Jaffal output
+        Consensus(Jaffal.out.join(Longgf.out).join(CTAT_LR.out))
 
-    CTAT_LR(fastq_channel2)
+        jaffal_out    = Jaffal.out
+        longgf_out    = Longgf.out
+        ctat_out      = CTAT_LR.out
+        consensus_out = Consensus.out
 
-    //find consensus between outputs, and filter out only consensus call from within Longgf (or Jaffal) output
-    fusion_output_ch1 = Jaffal.out.join(Longgf.out)
+        // if running with include_pvacfuse and input parameters (not input_consensus) create these channels:
+        if (run_pvac) {
+            // index 2 = jaffal ..._read_and_classification_filtered_NOnonmalignant
+            // index 5 = longgf ..._read_and_classification_filtered_NOnonmalignant
+            pvac_jaffal_ch  = Consensus.out.map{ row -> tuple(row[0], row[2]) }
+            pvac_longgf_ch  = Consensus.out.map{ row -> tuple(row[0], row[5]) }
+            alleles_channel = input_data.map{ name, unfiltered_rna_bam, rna_fastq, hla_alleles -> tuple(name, need_hla(name, hla_alleles)) }
+        }
+    }
+    // if running with include_pvacfuse and input_consensus parameters create these channels:
+    else {
+        // ---- Start from consensus files ----------------------------------
+        consensus_data = channel
+            .fromPath(params.consensus_input)
+            .splitCsv(header: ['name', 'jaffal_consensus', 'longgf_consensus', 'hla_alleles'], sep: ",")
+            .filter { row -> row.name != 'name' }
+            .map{ row -> tuple(
+                row.name,
+                file(row.jaffal_consensus, checkIfExists: true),
+                file(row.longgf_consensus, checkIfExists: true),
+                need_hla(row.name, opt_file(row.hla_alleles))
+            ) }
 
-    fusion_output_ch = fusion_output_ch1.join(CTAT_LR.out)
-
-    Consensus(fusion_output_ch)
-
-    //Run pVACfuse on AGFusion output (optional)
-    if (params.containsKey('include_pvacfuse') && params.include_pvacfuse) {
-
-        //Input into AGFusion and pvacfuse -for jaffal output 
-        pvac_jaffal_ch = Consensus.out
-            .map{ name, jaffal_consensus_NOnonmalignant,jaffal_consensus_read_and_classification_filtered_NOnonmalignant, jaffal_breakpoint_consensus_NOnonmalignant, longgf_consensus_NOnonmalignant, longgf_consensus_read_and_classification_filtered_NOnonmalignant, longgf_breakpoint_consensus_NOnonmalignant -> tuple(name, jaffal_consensus_read_and_classification_filtered_NOnonmalignant)}
+        pvac_jaffal_ch  = consensus_data.map{ name, jaffal_consensus, longgf_consensus, hla_alleles -> tuple(name, jaffal_consensus) }
+        pvac_longgf_ch  = consensus_data.map{ name, jaffal_consensus, longgf_consensus, hla_alleles -> tuple(name, longgf_consensus) }
+        alleles_channel = consensus_data.map{ name, jaffal_consensus, longgf_consensus, hla_alleles -> tuple(name, hla_alleles) }
+    }
+    // ---- AGFusion + pVACfuse (optional) ----------------------------------
+    if (run_pvac) {
         AGFusion_Jaffal(pvac_jaffal_ch)
-        jaffal_pvacfuse_input_ch = AGFusion_Jaffal.out.join(alleles_channel)
-        PvacFuse_Jaffal(jaffal_pvacfuse_input_ch)
+        PvacFuse_Jaffal(AGFusion_Jaffal.out.join(alleles_channel))
 
-        //Input into AGFusion and pvacfuse -for longgf output
-        pvac_longgf_ch = Consensus.out
-            .map{ name, jaffal_consensus_NOnonmalignant,jaffal_consensus_read_and_classification_filtered_NOnonmalignant, jaffal_breakpoint_consensus_NOnonmalignant, longgf_consensus_NOnonmalignant, longgf_consensus_read_and_classification_filtered_NOnonmalignant, longgf_breakpoint_consensus_NOnonmalignant -> tuple(name, longgf_consensus_read_and_classification_filtered_NOnonmalignant) }
         AGFusion_LongGF(pvac_longgf_ch)
         FilterAgfusion_LongGF(AGFusion_LongGF.out)
         longgf_pvacfuse_input_ch = FilterAgfusion_LongGF.out
@@ -84,21 +127,28 @@ workflow {
             .join(PvacFuse_Jaffal.out.map { row -> tuple(row[0], true) })  // wait for this sample's JAFFAL run
             .map { row -> row[0..-2] }                                      // drop the 'true' again
         PvacFuse_LongGF(longgf_pvacfuse_input_ch)
-        
+
+        jaffal_agfusion_out = AGFusion_Jaffal.out
+        longgf_agfusion_out = AGFusion_LongGF.out
+        filtered_longgf_out = FilterAgfusion_LongGF.out
+        jaffal_pvacfuse_out = PvacFuse_Jaffal.out
+        longgf_pvacfuse_out = PvacFuse_LongGF.out
     }
 
-    //tumour_channel.view()
     publish:
-    jaffal                = Jaffal.out
-    longgf                = Longgf.out
-    ctat_lr               = CTAT_LR.out
-    consensus             = Consensus.out
-    jaffal_agfusion       = (params.containsKey('include_pvacfuse') && params.include_pvacfuse) ? AGFusion_Jaffal.out : Channel.empty()
-    longgf_agfusion       = (params.containsKey('include_pvacfuse') && params.include_pvacfuse) ? AGFusion_LongGF.out : Channel.empty() 
-    filtered_longgf_agfusion  = (params.containsKey('include_pvacfuse') && params.include_pvacfuse) ? FilterAgfusion_LongGF.out : Channel.empty()
-    jaffal_pvacfuse_neoag        = (params.containsKey('include_pvacfuse') && params.include_pvacfuse) ? PvacFuse_Jaffal.out : Channel.empty()
-    longgf_pvacfuse_neoag        = (params.containsKey('include_pvacfuse') && params.include_pvacfuse) ? PvacFuse_LongGF.out : Channel.empty()
+    jaffal                   = jaffal_out
+    longgf                   = longgf_out
+    ctat_lr                  = ctat_out
+    consensus                = consensus_out
+    jaffal_agfusion          = jaffal_agfusion_out
+    longgf_agfusion          = longgf_agfusion_out
+    filtered_longgf_agfusion = filtered_longgf_out
+    jaffal_pvacfuse_neoag    = jaffal_pvacfuse_out
+    longgf_pvacfuse_neoag    = longgf_pvacfuse_out
 }
+
+
+
 
 output {    
 
