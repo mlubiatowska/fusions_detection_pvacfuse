@@ -14,6 +14,8 @@ Different fragments of this pipeline can be run:
 The pipeline supports optional AGFusion/pVACfuse for the JAFFAL and LongGF filtered consensus outputs; CTAT-LR is used for consensus but is not sent to those tools.
 This version does not output AGFusion annotation or pVACfuse results for CTAT-LR output format due to lack of compatibility between tools - this can be overcome later.
 
+![Pipeline metro map](./fusion_metro_map.png)
+
 ### INPUTS: 
 Input is a CSV file in which each row contains sample name and paths to required files.
 

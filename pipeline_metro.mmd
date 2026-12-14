@@ -33,7 +33,7 @@ end
 subgraph calling [Fusion Calling]
     jaffal [JAFFAL]
     ctat [CTAT-LR-Fusion]
-    prep [samtools sort -n]
+    prep [SAMtools sort\nby read name\n]
     longgf [LongGF]
     consensus [Consensus\n>=2 of 3 callers]
 
