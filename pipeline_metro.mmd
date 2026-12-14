@@ -16,6 +16,9 @@
 %%metro line: call | --input (Fusions calling)      | #2d5ab4
 %%metro line: pvac | --input --include_pvacfuse (Fusions calling and neoantigen prediction)  | #77b42d
 %%metro line: cons | --consensus_input (Neoantigen prediction) | #b42d5c
+%%metro grid: annotating | 2,0
+%%metro grid: neoantigens | 3,0,2,2
+%%metro section_x_padding: 65
 
 graph LR
 
@@ -32,25 +35,22 @@ subgraph calling [Fusion Calling]
     ctat [CTAT-LR-Fusion]
     prep [samtools sort -n]
     longgf [LongGF]
+    consensus [Consensus\n>=2 of 3 callers]
 
     fastq --> |call,pvac| jaffal
     fastq --> |call,pvac| ctat
     bam --> |call,pvac| prep
     prep --> |call,pvac| longgf
-end
-
-subgraph consensus_calling [Consensus Calling]
-    consensus [Consensus\n>=2 of 3 callers]
-
     jaffal --> |call,pvac| consensus
     longgf --> |call,pvac| consensus
     ctat --> |call,pvac| consensus
+    
 end
 
 subgraph annotating [Fusion Annotation]
     agf_j [AGFusion\nJAFFAL]
     agf_l [AGFusion\nLongGF]
-    filt_l [Filter\nAGFusion]
+    filt_l [Filter incomplete\nannotations]
 
     consensus --> |pvac| agf_j
     consensus --> |pvac| agf_l
