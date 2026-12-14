@@ -1,0 +1,70 @@
+%%metro title: Long-read Fusion Calling & Fusion Neoantigens
+%%metro mode: light
+%%metro theme: default
+%%metro legend: bl
+
+%%metro files: fastq | FASTQ | rna_fastq | banner
+%%metro files: bam   | BAM   | unfiltered_rna_bam | banner
+%%metro files: jcons | CSV   | jaffal_filtered | banner
+%%metro files: lcons | CSV   | longgf_filtered | banner
+%%metro files: hla   | TSV   | hla_alleles | banner
+
+%% Run modes (one line per way of launching main.nf)
+%%   call : --input                      -> fusion calling + consensus only
+%%   pvac : --input --include_pvacfuse   -> full pipeline
+%%   cons : --consensus_input            -> start at AGFusion from existing consensus files
+%%metro line: call | --input (Fusions calling)      | #2d5ab4
+%%metro line: pvac | --input --include_pvacfuse (Fusions calling and neoantigen prediction)  | #77b42d
+%%metro line: cons | --consensus_input (Neoantigen prediction) | #b42d5c
+
+graph LR
+
+subgraph inputs [Inputs]
+    fastq
+    bam
+    jcons
+    lcons
+    hla
+end
+
+subgraph calling [Fusion Calling]
+    jaffal [JAFFAL]
+    ctat [CTAT-LR-Fusion]
+    prep [samtools sort -n]
+    longgf [LongGF]
+
+    fastq --> |call,pvac| jaffal
+    fastq --> |call,pvac| ctat
+    bam --> |call,pvac| prep
+    prep --> |call,pvac| longgf
+end
+
+subgraph consensus_calling [Consensus Calling]
+    consensus [Consensus\n>=2 of 3 callers]
+
+    jaffal --> |call,pvac| consensus
+    longgf --> |call,pvac| consensus
+    ctat --> |call,pvac| consensus
+end
+
+subgraph annotating [Fusion Annotation]
+    agf_j [AGFusion\nJAFFAL]
+    agf_l [AGFusion\nLongGF]
+    filt_l [Filter\nAGFusion]
+
+    consensus --> |pvac| agf_j
+    consensus --> |pvac| agf_l
+    jcons --> |cons| agf_j
+    lcons --> |cons| agf_l
+    agf_l --> |pvac,cons| filt_l
+end
+
+subgraph neoantigens [Neoantigen Prediction]
+    pvac_j [pVACfuse\nJAFFAL]
+    pvac_l [pVACfuse\nLongGF]
+
+    agf_j --> |pvac,cons| pvac_j
+    filt_l --> |pvac,cons| pvac_l
+    hla --> |pvac,cons| pvac_j
+    hla --> |pvac,cons| pvac_l
+end
